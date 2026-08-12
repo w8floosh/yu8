@@ -93,6 +93,14 @@ whole prompt. This engine runs one continuous loop: prefill once, then per
 frame a forced codebook token + 7 greedy decode steps, carrying the KV
 cache throughout. Same tokens, ~5× fewer calls and no re-prefix.
 
+**Batching across tracks and segments** (inspired by
+[YuE-UI](https://github.com/joeljuvel/YuE-UI)): all 6 s segments from *both*
+tracks are collected into one pool and processed in batches sized by the KV
+budget (default 4), instead of 2-chunks per track. Trailing partial segments
+are silence-padded to 300 frames (instead of being dropped) and trimmed
+after generation, avoiding the short-batch quality degradation. Logits are
+window-sliced (`[46358:53526)`) instead of masked before argmax.
+
 ## Results (measured on RTX 3080 Ti, 12 GB)
 
 ### Per-linear microbenchmark (`bench.py`) — decode step, M=1
@@ -120,8 +128,24 @@ bandwidth-bound: 6.2 GB of INT8 weights are read once per token).
 ### Stage-2 refinement (60 s track, batch 2)
 
 - stock loop: > 8 min for the first track without completing;
-- this engine: **~4.8 min per track** (both tracks + decode + mix +
-  vocoder: ~12–15 min total for a 2-segment song).
+- this engine, per-track batching (batch 2): **~4.8 min per track**;
+- this engine, cross-track batching (batch 4): **~5 min for BOTH tracks**
+  (including decode, mix, vocoder, post-processing) — ~2× faster stage 2,
+  with 0 out-of-range codec codes in the final output.
+
+### Comparison with YuE-UI (EXL2/ExLlamaV2)
+
+[YuE-UI](https://github.com/joeljuvel/YuE-UI) runs stage 1 through
+ExLlamaV2 with EXL2 4-bit weights. We adopted from it the stage-2
+cross-segment batching, silence padding, and window-sliced argmax (above),
+but did not adopt the ExLlamaV2 runtime itself:
+
+- **Precision**: EXL2 4-bit is lower precision than this engine's INT8;
+- **Install friction**: its wheels target torch 2.6/cu124 (this engine:
+  torch 2.7.1/cu126) and require converting checkpoints to EXL2 format;
+- **CFG**: its mask+position-offset CFG trick is built around ExLlama's
+  position-aware attention; this engine's fused batch-2 CFG already has
+  exact HF semantics with less KV cache.
 
 ### Correctness
 

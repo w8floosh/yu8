@@ -50,7 +50,7 @@ def parse_args():
     p.add_argument("--genre_txt", type=str, required=True)
     p.add_argument("--lyrics_txt", type=str, required=True)
     p.add_argument("--run_n_segments", type=int, default=2)
-    p.add_argument("--stage2_batch_size", type=int, default=2)
+    p.add_argument("--stage2_batch_size", type=int, default=4)
     p.add_argument("--max_new_tokens", type=int, default=3000)
     p.add_argument("--repetition_penalty", type=float, default=1.1)
     p.add_argument("--guidance_scale", type=float, default=1.5)
@@ -285,41 +285,33 @@ def main():
     codec_model.to(device)
     codec_model.eval()
 
-    def stage2_generate(model, prompt, batch_size=16):
-        codec_ids = codectool.unflatten(prompt, n_quantizer=1)
-        codec_ids = codectool.offset_tok_ids(codec_ids, global_offset=codectool.global_offset,
-                                             codebook_size=codectool.codebook_size,
-                                             num_codebooks=codectool.num_codebooks).astype(np.int32)
-        if batch_size > 1:
-            codec_list = [codec_ids[:, i * 300:(i + 1) * 300] for i in range(batch_size)]
-            codec_ids = np.concatenate(codec_list, axis=0)
-            prompt_ids = np.concatenate([
-                np.tile([mmtokenizer.soa, mmtokenizer.stage_1], (batch_size, 1)),
-                codec_ids, np.tile([mmtokenizer.stage_2], (batch_size, 1))], axis=1)
-        else:
-            prompt_ids = np.concatenate([
-                np.array([mmtokenizer.soa, mmtokenizer.stage_1]),
-                codec_ids.flatten(), np.array([mmtokenizer.stage_2])]).astype(np.int32)
-            prompt_ids = prompt_ids[np.newaxis, ...]
-        codec_ids = torch.as_tensor(codec_ids).to(device)
-        prompt_ids = torch.as_tensor(prompt_ids).to(device)
-        B, FRAMES = codec_ids.shape
-        block_mask = block_mask_mask(model.config.vocab_size, [(0, 46358), (53526, model.config.vocab_size)], device)
+    SILENCE = 45798  # xcodec code 464 in token space (YuE-UI's silence padding)
 
-        # One continuous decode loop instead of one generate() call per frame:
-        # stock YuE did ~2000 separate generate() calls (re-prefix + overhead each).
+    def stage2_generate_batch(model, prompt_ids, codec_ids, trim_frames):
+        """Continuous teacher-forced decode for a batch of equal-length segments.
+
+        prompt_ids: [B, L] token ids (already offset), codec_ids: [B, F] offset
+        codebook-0 tokens, trim_frames: [B] real frame count per row (silence
+        padding is trimmed after generation). One loop for the whole batch --
+        stock YuE issued one generate() call per frame; YuE-UI batches all
+        segments that fit the KV budget.
+        """
+        B = prompt_ids.shape[0]
+        prompt_t = torch.as_tensor(prompt_ids).to(device)
+        codec_t = torch.as_tensor(codec_ids).to(device)
         with torch.no_grad():
-            out = model(input_ids=prompt_ids, use_cache=True)
+            out = model(input_ids=prompt_t, use_cache=True)
             cache = out.past_key_values
             per_row = [[] for _ in range(B)]
-            for f in range(FRAMES):
+            for f in range(codec_t.shape[1]):
                 # teacher-forced stage-1 codebook token
-                out = model(input_ids=codec_ids[:, f:f + 1], past_key_values=cache, use_cache=True)
+                out = model(input_ids=codec_t[:, f:f + 1], past_key_values=cache, use_cache=True)
                 cache = out.past_key_values
                 logits = out.logits[:, -1]
-                toks = [codec_ids[:, f]]
+                toks = [codec_t[:, f]]
                 for _ in range(7):
-                    t = logits.masked_fill_(block_mask, -float("inf")).argmax(dim=-1)
+                    # slice the allowed token window instead of masking
+                    t = logits[:, 46358:53526].argmax(dim=-1) + 46358
                     toks.append(t)
                     out = model(input_ids=t.unsqueeze(1), past_key_values=cache, use_cache=True)
                     cache = out.past_key_values
@@ -327,36 +319,60 @@ def main():
                 frame = torch.stack(toks)  # [8, B]
                 for b in range(B):
                     per_row[b].append(frame[:, b])
-        output = np.concatenate(
-            [torch.stack(per_row[b]).reshape(-1).cpu().numpy() for b in range(B)])
-        return output
+        streams = [torch.stack(per_row[b]).reshape(-1).cpu().numpy() for b in range(B)]
+        for b in range(B):
+            streams[b] = streams[b][:8 * trim_frames[b]]  # drop silence-padded frames
+        return streams
 
     def stage2_inference(model, stage1_output_set, batch_size=4):
         stage2_result = []
-        for path in tqdm(stage1_output_set, desc="Stage2 inference..."):
+        tracks = []
+        for path in stage1_output_set:
             out_fn = os.path.join(stage2_output_dir, os.path.basename(path))
             if os.path.exists(out_fn):
                 print(f"{out_fn} stage2 has done.")
                 stage2_result.append(out_fn)
                 continue
-            prompt = np.load(path).astype(np.int32)
-            output_duration = prompt.shape[-1] // 50 // 6 * 6
-            num_batch = output_duration // 6
-            if num_batch <= batch_size:
-                output = stage2_generate(model, prompt[:, :output_duration * 50], batch_size=num_batch)
-            else:
-                segments = []
-                num_segments = (num_batch // batch_size) + (1 if num_batch % batch_size != 0 else 0)
-                for seg in range(num_segments):
-                    start = seg * batch_size * 300
-                    end = min((seg + 1) * batch_size * 300, output_duration * 50)
-                    cur = batch_size if seg != num_segments - 1 or num_batch % batch_size == 0 else num_batch % batch_size
-                    segments.append(stage2_generate(model, prompt[:, start:end], batch_size=cur))
-                output = np.concatenate(segments, axis=0)
-            if output_duration * 50 != prompt.shape[-1]:
-                ending = stage2_generate(model, prompt[:, output_duration * 50:], batch_size=1)
-                output = np.concatenate([output, ending], axis=0)
-            output = codectool_stage2.ids2npy(output)
+            tracks.append((out_fn, np.load(path).astype(np.int32)))
+        if not tracks:
+            return stage2_result
+
+        # Collect all 6s segments from every track (YuE-UI style), silence-padding
+        # the trailing partial segment instead of dropping it.
+        segments = []  # (track_idx, seg_order, true_frames, codec_offset [1, L])
+        for ti, (_, prompt) in enumerate(tracks):
+            n_full = prompt.shape[-1] // 50 // 6 * 6 * 50
+            for s in range(0, n_full, 300):
+                seg = prompt[:, s:s + 300]
+                off = codectool.offset_tok_ids(seg, global_offset=codectool.global_offset,
+                                               codebook_size=codectool.codebook_size,
+                                               num_codebooks=codectool.num_codebooks).astype(np.int32)
+                segments.append((ti, s // 300, 300, off))
+            rem = prompt.shape[-1] - n_full
+            if rem > 0:
+                off = codectool.offset_tok_ids(prompt[:, n_full:], global_offset=codectool.global_offset,
+                                               codebook_size=codectool.codebook_size,
+                                               num_codebooks=codectool.num_codebooks).astype(np.int32)
+                off = np.concatenate([off, np.full((1, 300 - rem), SILENCE, dtype=np.int32)], axis=1)
+                segments.append((ti, n_full // 300, rem, off))
+
+        out_streams = {ti: [] for ti in range(len(tracks))}
+        for b0 in range(0, len(segments), batch_size):
+            batch = segments[b0:b0 + batch_size]
+            prompt_ids = np.stack([
+                np.concatenate([[mmtokenizer.soa, mmtokenizer.stage_1],
+                                off.flatten(), [mmtokenizer.stage_2]]).astype(np.int32)
+                for (_, _, _, off) in batch])
+            codec_ids = np.stack([off[0] for (_, _, _, off) in batch])
+            trim = [tf for (_, _, tf, _) in batch]
+            streams = stage2_generate_batch(model, prompt_ids, codec_ids, trim)
+            for (ti, so, _, _), stream in zip(batch, streams):
+                out_streams[ti].append((so, stream))
+
+        for ti, (out_fn, _) in enumerate(tracks):
+            parts = sorted(out_streams[ti], key=lambda x: x[0])
+            stream = np.concatenate([p[1] for p in parts]) if parts else np.array([], dtype=np.int32)
+            output = codectool_stage2.ids2npy(stream)
             fixed = copy.deepcopy(output)
             for i, line in enumerate(output):
                 for j, element in enumerate(line):
