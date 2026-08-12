@@ -101,6 +101,13 @@ are silence-padded to 300 frames (instead of being dropped) and trimmed
 after generation, avoiding the short-batch quality degradation. Logits are
 window-sliced (`[46358:53526)`) instead of masked before argmax.
 
+**Stage-2 INT8 engine**: the stage-2 model (a 1B Llama, 32 layers) can run
+through the *same* decoder engine as stage 1 (`--stage2-int8-ckpt`).
+This matters on Ampere: bf16 has no native tensor cores (emulated path),
+and the stock transformers loop keeps a CPU core busy between steps. INT8
+tensor cores + CUDA-graph decode fix both, cutting stage 2 from ~5 min to
+~2.5 min for both tracks of a 60 s song.
+
 ## Results (measured on RTX 3080 Ti, 12 GB)
 
 ### Per-linear microbenchmark (`bench.py`) — decode step, M=1
@@ -128,10 +135,16 @@ bandwidth-bound: 6.2 GB of INT8 weights are read once per token).
 ### Stage-2 refinement (60 s track, batch 2)
 
 - stock loop: > 8 min for the first track without completing;
-- this engine, per-track batching (batch 2): **~4.8 min per track**;
-- this engine, cross-track batching (batch 4): **~5 min for BOTH tracks**
-  (including decode, mix, vocoder, post-processing) — ~2× faster stage 2,
-  with 0 out-of-range codec codes in the final output.
+- this engine, per-track batching (batch 2, bf16): **~4.8 min per track**;
+- cross-track batching (batch 4, bf16): **~5 min for BOTH tracks**;
+- **INT8 engine + CUDA graph (batch 4): ~2.5 min for BOTH tracks** —
+  including decode, mix, vocoder and post-processing, with 0 out-of-range
+  codec codes (same output as the bf16 path).
+
+Why stage 2 was slow despite plenty of VRAM: bf16 has no native tensor
+cores on Ampere (emulated matmul), and the stock transformers per-step
+glue kept the CPU busy while the GPU idled (~75% util at 11.5 GB VRAM).
+The INT8 engine removes both.
 
 ### Comparison with YuE-UI (EXL2/ExLlamaV2)
 
@@ -186,12 +199,18 @@ python convert.py --fp16-dir models/fp16-s1 \
 # optional: rm -rf models/fp16-s1   # 12.4 GB freed; only the INT8 ckpt is needed
 ```
 
+```bash
+python convert.py --fp16-dir <dir of m-a-p/YuE-s2-1B-general> \
+    --out models/s2/yue-s2-1b-int8.safetensors \
+    --config <dir>/config.json
+```
+
 ### 2. Generate a song
 
 ```bash
 python run_infer.py \
     --int8-ckpt models/yue-s1-7b-cot-int8.safetensors \
-    --stage2_model <path-or-id of m-a-p/YuE-s2-1B-general> \
+    --stage2-int8-ckpt models/s2/yue-s2-1b-int8.safetensors \
     --genre_txt /path/to/YuE/prompt_egs/genre.txt \
     --lyrics_txt /path/to/YuE/prompt_egs/lyrics.txt \
     --run_n_segments 2 \
@@ -199,6 +218,9 @@ python run_infer.py \
     --seed 42 \
     --output_dir output
 ```
+
+(Without `--stage2-int8-ckpt`, stage 2 falls back to the stock bf16 model
+given by `--stage2_model` — slower but useful for cross-checking.)
 
 The full pipeline runs: stage-1 (this engine) → stage-2 refinement →
 codec decode → vocal/instrumental mix → vocoder upsampling →

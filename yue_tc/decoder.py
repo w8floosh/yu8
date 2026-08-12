@@ -38,7 +38,11 @@ class _Layer(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         h = getattr(cfg, "hidden_size", 4096)
-        kv = getattr(cfg, "num_key_value_heads", 4) * getattr(cfg, "head_dim", 128)
+        nh = getattr(cfg, "num_attention_heads", 32)
+        hd = getattr(cfg, "head_dim", None)
+        if hd is None:
+            hd = h // nh
+        kv = getattr(cfg, "num_key_value_heads", 4) * hd
         eps = getattr(cfg, "rms_norm_eps", 1e-5)
         inter = getattr(cfg, "intermediate_size", 11008)
         self.input_norm = RMSNorm(h, eps)
@@ -50,13 +54,16 @@ class _Layer(nn.Module):
 
 
 class Int8LlamaDecoder(nn.Module):
-    def __init__(self, cfg, max_len: int = 16384, dtype: torch.dtype = torch.float16):
+    def __init__(self, cfg, max_len: int = 16384, batch_size: int = 2,
+                 dtype: torch.dtype = torch.float16):
         super().__init__()
         self.cfg = cfg
+        self.batch_size = batch_size
         self.hidden = getattr(cfg, "hidden_size", 4096)
         self.n_heads = getattr(cfg, "num_attention_heads", 32)
         self.n_kv = getattr(cfg, "num_key_value_heads", 4)
-        self.head_dim = getattr(cfg, "head_dim", 128)
+        hd = getattr(cfg, "head_dim", None)
+        self.head_dim = hd if hd is not None else self.hidden // self.n_heads
         self.kv_dim = self.n_kv * self.head_dim
         self.max_len = max_len
         n_layers = getattr(cfg, "num_hidden_layers", 32)
@@ -77,11 +84,11 @@ class Int8LlamaDecoder(nn.Module):
         self.register_buffer("cos", freqs.cos().to(dtype))
         self.register_buffer("sin", freqs.sin().to(dtype))
 
-        # Static KV cache: [layer, batch=2, max_len, kv_heads, head_dim].
+        # Static KV cache: [layer, batch, max_len, kv_heads, head_dim].
         self.register_buffer("k_cache", torch.zeros(
-            n_layers, 2, max_len, self.n_kv, self.head_dim, dtype=dtype))
+            n_layers, batch_size, max_len, self.n_kv, self.head_dim, dtype=dtype))
         self.register_buffer("v_cache", torch.zeros_like(self.k_cache))
-        self.register_buffer("seqlens", torch.zeros(2, dtype=torch.int32))
+        self.register_buffer("seqlens", torch.zeros(batch_size, dtype=torch.int32))
 
         self.graph: torch.cuda.CUDAGraph | None = None
         self.token_buf = None
@@ -147,22 +154,49 @@ class Int8LlamaDecoder(nn.Module):
         self.seqlens.copy_(torch.tensor([L, 1], dtype=torch.int32, device=x0.device))
         return torch.stack([cond_logits, uncond_logits])  # [2, vocab]
 
+    @torch.inference_mode()
+    def prefill_batch(self, input_ids: torch.Tensor) -> None:
+        """Plain prefill (no CFG branch): input_ids [B, L] -> cache filled,
+        seqlens = [L] * B. Used by stage 2 (batch refinement)."""
+        B, L = input_ids.shape
+        pos = torch.arange(L, device=input_ids.device)
+        x = self.embed(input_ids)
+        for li, layer in enumerate(self.layers):
+            h_in = layer.input_norm(x).reshape(-1, self.hidden)
+            qkv = layer.qkv(h_in)
+            q = qkv[:, : self.hidden].view(B, L, self.n_heads, self.head_dim)
+            k = qkv[:, self.hidden : self.hidden + self.kv_dim].view(B, L, self.n_kv, self.head_dim)
+            v = qkv[:, self.hidden + self.kv_dim :].view(B, L, self.n_kv, self.head_dim)
+            q = self._rope(q, pos)
+            k = self._rope(k, pos)
+            o = flash_attn_func(q, k, v, causal=True)  # [B, L, H, D]
+            o = o.reshape(-1, self.hidden)
+            x = x + layer.o(o).reshape(B, L, self.hidden)
+            h2 = layer.post_norm(x)
+            gu = layer.gate_up(h2.reshape(-1, self.hidden)).reshape(B, L, layer.gate_up.out_features)
+            g, u = gu.chunk(2, dim=-1)
+            x = x + layer.down((F.silu(g) * u).reshape(-1, layer.down.in_features)).reshape(B, L, self.hidden)
+            self.k_cache[li, :, :L].copy_(k)
+            self.v_cache[li, :, :L].copy_(v)
+        self.seqlens.fill_(L)
+
     # ------------------------------------------------------------ decode step
 
     @torch.inference_mode()
     def decode_step(self, token_ids: torch.Tensor) -> torch.Tensor:
-        """One batched decode step. token_ids: [2] (cond, uncond share the
-        same next token). Returns logits [2, vocab]. Writes KV at seqlens."""
-        x = self.embed(token_ids)  # [2, hidden]
+        """One batched decode step. token_ids: [B] (all rows share the same
+        next token). Returns logits [B, vocab]. Writes KV at seqlens."""
+        B = self.batch_size
+        x = self.embed(token_ids)  # [B, hidden]
         if x.shape[0] < DECODE_PAD:
             x = torch.cat([x, x.new_zeros(DECODE_PAD - x.shape[0], self.hidden)])
         kv_s = self.seqlens
         for li, layer in enumerate(self.layers):
             h_in = layer.input_norm(x)
-            qkv = layer.qkv(h_in)[:2].contiguous()
-            q = qkv[:, : self.hidden].view(2, 1, self.n_heads, self.head_dim)
-            k = qkv[:, self.hidden : self.hidden + self.kv_dim].view(2, 1, self.n_kv, self.head_dim)
-            v = qkv[:, self.hidden + self.kv_dim :].view(2, 1, self.n_kv, self.head_dim)
+            qkv = layer.qkv(h_in)[:B].contiguous()
+            q = qkv[:, : self.hidden].view(B, 1, self.n_heads, self.head_dim)
+            k = qkv[:, self.hidden : self.hidden + self.kv_dim].view(B, 1, self.n_kv, self.head_dim)
+            v = qkv[:, self.hidden + self.kv_dim :].view(B, 1, self.n_kv, self.head_dim)
             # NOTE: rotary is applied here (verified vs HF) instead of inside
             # flash_attn_with_kvcache, whose rotary path is broken in the
             # sm_86 build (writes garbage keys; no-rotary path is exact).
@@ -171,27 +205,27 @@ class Int8LlamaDecoder(nn.Module):
             o = flash_attn_with_kvcache(
                 q, self.k_cache[li], self.v_cache[li],
                 cache_seqlens=kv_s, k=k, v=v, causal=True)
-            o = o.view(2, self.hidden)
+            o = o.view(B, self.hidden)
             if o.shape[0] < DECODE_PAD:
-                o = torch.cat([o, o.new_zeros(DECODE_PAD - 2, self.hidden)])
+                o = torch.cat([o, o.new_zeros(DECODE_PAD - B, self.hidden)])
             x = x + layer.o(o)
             h2 = layer.post_norm(x)
             gu = layer.gate_up(h2)
             g, u = gu.chunk(2, dim=-1)
             x = x + layer.down(F.silu(g) * u)
         self.seqlens.add_(1)
-        return self.lm_head(self.final_norm(x)[:2])  # [2, vocab]
+        return self.lm_head(self.final_norm(x)[: self.batch_size])  # [B, vocab]
 
     # ------------------------------------------------------------ cuda graph
 
     def warmup_decode(self, n: int = 3):
-        tok = torch.zeros(2, dtype=torch.int64, device=self.k_cache.device)
+        tok = torch.zeros(self.batch_size, dtype=torch.int64, device=self.k_cache.device)
         for _ in range(n):
             self.decode_step(tok)
 
     def capture_graph(self):
-        self.token_buf = torch.zeros(2, dtype=torch.int64, device=self.k_cache.device)
-        self.logits_buf = torch.empty(2, self.cfg.vocab_size, dtype=torch.float16,
+        self.token_buf = torch.zeros(self.batch_size, dtype=torch.int64, device=self.k_cache.device)
+        self.logits_buf = torch.empty(self.batch_size, self.cfg.vocab_size, dtype=torch.float16,
                                       device=self.k_cache.device)
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph):
@@ -212,7 +246,8 @@ class Int8LlamaDecoder(nn.Module):
     # ------------------------------------------------------------------- load
 
     @classmethod
-    def from_ckpt(cls, ckpt_path: str, max_len: int = 16384, device: str = "cuda") -> "Int8LlamaDecoder":
+    def from_ckpt(cls, ckpt_path: str, max_len: int = 16384, batch_size: int = 2,
+                  device: str = "cuda") -> "Int8LlamaDecoder":
         """Load an INT8 checkpoint (convert.py output) plus the model config.
 
         The config JSON must sit next to the checkpoint (config.json).
@@ -236,13 +271,13 @@ class Int8LlamaDecoder(nn.Module):
             num_hidden_layers: int = raw.get("num_hidden_layers", 32)
             num_attention_heads: int = raw.get("num_attention_heads", 32)
             num_key_value_heads: int = raw.get("num_key_value_heads", 4)
-            head_dim: int = raw.get("head_dim", 128)
+            head_dim: int = raw.get("head_dim") or raw.get("hidden_size", 4096) // raw.get("num_attention_heads", 32)
             intermediate_size: int = raw.get("intermediate_size", 11008)
             rms_norm_eps: float = raw.get("rms_norm_eps", 1e-5)
             rope_theta: float = raw.get("rope_theta", 10000.0)
             max_position_embeddings: int = raw.get("max_position_embeddings", 16384)
 
-        decoder = cls(Cfg(), max_len=max_len)
+        decoder = cls(Cfg(), max_len=max_len, batch_size=batch_size)
         state = load_file(ckpt_path)
         missing = decoder.load_state_dict(state, strict=False)
         if missing.unexpected_keys:

@@ -1,4 +1,4 @@
-"""Convert the original fp16 YuE s1 checkpoint to our INT8 format.
+"""Convert a fp16/bf16 Llama checkpoint (YuE stage-1 or stage-2) to INT8.
 
     python convert.py --fp16-dir <dir with safetensors shards + config.json> \
                       --out models/yue-s1-7b-cot-int8.safetensors
@@ -13,13 +13,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 
 import torch
 from safetensors.torch import load_file, save_file
 
 from yue_tc.kernels import quantize_weight
-
-LAYERS = 32
 
 
 def convert(fp16_dir: str, out_path: str):
@@ -37,12 +36,15 @@ def convert(fp16_dir: str, out_path: str):
         print(f"loading {shard}")
         state.update(load_file(os.path.join(fp16_dir, shard)))
 
+    layers = max(int(m.group(1)) for k in state for m in [re.match(r"model\.layers\.(\d+)\.", k)] if m) + 1
+    print(f"layers: {layers}")
+
     out: dict[str, torch.Tensor] = {}
     out["embed.weight"] = state["model.embed_tokens.weight"].half().contiguous()
     out["lm_head.weight"] = state["lm_head.weight"].half().contiguous()
     out["final_norm.weight"] = state["model.norm.weight"].half().contiguous()
 
-    for i in range(LAYERS):
+    for i in range(layers):
         pre = f"model.layers.{i}"
         q = state[f"{pre}.self_attn.q_proj.weight"]
         k = state[f"{pre}.self_attn.k_proj.weight"]

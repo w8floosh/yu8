@@ -46,6 +46,8 @@ def parse_args():
     p = argparse.ArgumentParser(description="YuE with TensorCore INT8 stage-1")
     p.add_argument("--int8-ckpt", type=str, required=True, help="Path to converted INT8 stage-1 checkpoint")
     p.add_argument("--stage2_model", type=str, default="m-a-p/YuE-s2-1B-general")
+    p.add_argument("--stage2-int8-ckpt", type=str, default="",
+                   help="INT8 stage-2 checkpoint (convert.py output); uses the fast decoder engine instead of transformers")
     p.add_argument("--cuda_idx", type=int, default=0)
     p.add_argument("--genre_txt", type=str, required=True)
     p.add_argument("--lyrics_txt", type=str, required=True)
@@ -162,7 +164,7 @@ def stage1_generate(decoder: Int8LlamaDecoder, input_ids: torch.Tensor,
 
 def main():
     args = parse_args()
-    for attr in ("int8_ckpt", "genre_txt", "lyrics_txt", "stage2_model", "output_dir"):
+    for attr in ("int8_ckpt", "stage2_int8_ckpt", "genre_txt", "lyrics_txt", "stage2_model", "output_dir"):
         if getattr(args, attr):
             setattr(args, attr, os.path.abspath(getattr(args, attr)))
     random.seed(args.seed)
@@ -268,14 +270,21 @@ def main():
         torch.cuda.empty_cache()
 
     # ---- stage 2
-    from transformers import AutoModelForCausalLM
+    int8_decoder = None
+    if args.stage2_int8_ckpt:
+        print("Stage 2 inference (INT8 decoder engine)...")
+        int8_decoder = Int8LlamaDecoder.from_ckpt(
+            args.stage2_int8_ckpt, max_len=4096, batch_size=args.stage2_batch_size)
+        int8_decoder = int8_decoder.to(device).eval()
+    else:
+        from transformers import AutoModelForCausalLM
 
-    print("Stage 2 inference...")
-    model_stage2 = AutoModelForCausalLM.from_pretrained(
-        args.stage2_model, torch_dtype=torch.bfloat16,
-        attn_implementation="flash_attention_2")
-    model_stage2.to(device)
-    model_stage2.eval()
+        print("Stage 2 inference...")
+        model_stage2 = AutoModelForCausalLM.from_pretrained(
+            args.stage2_model, torch_dtype=torch.bfloat16,
+            attn_implementation="flash_attention_2")
+        model_stage2.to(device)
+        model_stage2.eval()
 
     model_config = OmegaConf.load(os.path.join(INFERENCE_DIR, "xcodec_mini_infer/final_ckpt/config.yaml"))
     codec_model = eval(model_config.generator.name)(**model_config.generator.config).to(device)
@@ -286,6 +295,32 @@ def main():
     codec_model.eval()
 
     SILENCE = 45798  # xcodec code 464 in token space (YuE-UI's silence padding)
+
+    def stage2_generate_batch_int8(decoder, prompt_ids, codec_ids, trim_frames):
+        """Teacher-forced refinement via the INT8 decoder engine (CUDA graph)."""
+        B = prompt_ids.shape[0]
+        prompt_t = torch.as_tensor(prompt_ids).to(device)
+        codec_t = torch.as_tensor(codec_ids).to(device)
+        decoder.prefill_batch(prompt_t)
+        if decoder.graph is None:
+            decoder.warmup_decode(3)
+            decoder.seqlens.fill_(prompt_t.shape[1])
+            decoder.capture_graph()
+        per_row = [[] for _ in range(B)]
+        for f in range(codec_t.shape[1]):
+            logits = decoder.replay_step(codec_t[:, f])
+            toks = [codec_t[:, f]]
+            for _ in range(7):
+                t = logits[:, 46358:53526].argmax(dim=-1) + 46358
+                toks.append(t)
+                logits = decoder.replay_step(t)
+            frame = torch.stack(toks)  # [8, B]
+            for b in range(B):
+                per_row[b].append(frame[:, b])
+        streams = [torch.stack(per_row[b]).reshape(-1).cpu().numpy() for b in range(B)]
+        for b in range(B):
+            streams[b] = streams[b][:8 * trim_frames[b]]
+        return streams
 
     def stage2_generate_batch(model, prompt_ids, codec_ids, trim_frames):
         """Continuous teacher-forced decode for a batch of equal-length segments.
@@ -324,7 +359,7 @@ def main():
             streams[b] = streams[b][:8 * trim_frames[b]]  # drop silence-padded frames
         return streams
 
-    def stage2_inference(model, stage1_output_set, batch_size=4):
+    def stage2_inference(model, stage1_output_set, batch_size=4, int8_decoder=None):
         stage2_result = []
         tracks = []
         for path in stage1_output_set:
@@ -357,6 +392,7 @@ def main():
                 segments.append((ti, n_full // 300, rem, off))
 
         out_streams = {ti: [] for ti in range(len(tracks))}
+        gen_fn = stage2_generate_batch_int8 if int8_decoder is not None else stage2_generate_batch
         for b0 in range(0, len(segments), batch_size):
             batch = segments[b0:b0 + batch_size]
             prompt_ids = np.stack([
@@ -365,7 +401,10 @@ def main():
                 for (_, _, _, off) in batch])
             codec_ids = np.stack([off[0] for (_, _, _, off) in batch])
             trim = [tf for (_, _, tf, _) in batch]
-            streams = stage2_generate_batch(model, prompt_ids, codec_ids, trim)
+            if int8_decoder is not None:
+                streams = gen_fn(int8_decoder, prompt_ids, codec_ids, trim)
+            else:
+                streams = gen_fn(model, prompt_ids, codec_ids, trim)
             for (ti, so, _, _), stream in zip(batch, streams):
                 out_streams[ti].append((so, stream))
 
@@ -383,7 +422,9 @@ def main():
             stage2_result.append(out_fn)
         return stage2_result
 
-    stage2_result = stage2_inference(model_stage2, stage1_output_set, batch_size=args.stage2_batch_size)
+    stage2_result = stage2_inference(
+        model_stage2 if int8_decoder is None else None,
+        stage1_output_set, batch_size=args.stage2_batch_size, int8_decoder=int8_decoder)
     print("Stage 2 DONE.\n")
 
     # ---- mix tracks at 16 kHz, then vocoder-upsample to 48 kHz
