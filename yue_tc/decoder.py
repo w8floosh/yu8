@@ -1,0 +1,250 @@
+"""INT8 TensorCore Llama decoder for YuE stage-1, built for the RTX 3080 Ti.
+
+Design (vs. the bitsandbytes path it replaces):
+  - every linear (q/k/v fused, o, gate/up fused, down) is one fused Triton
+    IMMA kernel: in-kernel per-token quant, INT8 dot, fp16 epilogue;
+  - KV cache is static (pre-allocated, [layer, batch, max_len, kv_heads, hd])
+    so the whole decode step has fixed shapes and can be captured into a
+    CUDA graph (per-step Python overhead ~= 0);
+  - classifier-free guidance runs both branches as batch=2 in ONE decode
+    step (single GEMMs, single flash call) instead of two unbatched model
+    calls per token (HF's UnbatchedClassifierFreeGuidanceLogitsProcessor);
+  - attention is flash_attn_with_kvcache with GQA (32/4 heads), RoPE
+    applied inside the kernel; prefill uses flash_attn_func (causal).
+"""
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from flash_attn import flash_attn_func, flash_attn_with_kvcache
+
+from yue_tc.kernels import Int8Linear
+
+DECODE_PAD = 32  # decode GEMMs run at M=32 (torch cuBLAS IMMA needs M > 16)
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-5):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight
+
+
+class _Layer(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        h = getattr(cfg, "hidden_size", 4096)
+        kv = getattr(cfg, "num_key_value_heads", 4) * getattr(cfg, "head_dim", 128)
+        eps = getattr(cfg, "rms_norm_eps", 1e-5)
+        inter = getattr(cfg, "intermediate_size", 11008)
+        self.input_norm = RMSNorm(h, eps)
+        self.qkv = Int8Linear(h, h + 2 * kv)          # fused q/k/v
+        self.o = Int8Linear(h, h)
+        self.post_norm = RMSNorm(h, eps)
+        self.gate_up = Int8Linear(h, 2 * inter)  # fused gate/up
+        self.down = Int8Linear(inter, h)
+
+
+class Int8LlamaDecoder(nn.Module):
+    def __init__(self, cfg, max_len: int = 16384, dtype: torch.dtype = torch.float16):
+        super().__init__()
+        self.cfg = cfg
+        self.hidden = getattr(cfg, "hidden_size", 4096)
+        self.n_heads = getattr(cfg, "num_attention_heads", 32)
+        self.n_kv = getattr(cfg, "num_key_value_heads", 4)
+        self.head_dim = getattr(cfg, "head_dim", 128)
+        self.kv_dim = self.n_kv * self.head_dim
+        self.max_len = max_len
+        n_layers = getattr(cfg, "num_hidden_layers", 32)
+        inter = getattr(cfg, "intermediate_size", 11008)
+        eps = getattr(cfg, "rms_norm_eps", 1e-5)
+        rope_theta = getattr(cfg, "rope_theta", 10000.0)
+        vocab = getattr(cfg, "vocab_size", 83968)
+
+        self.embed = nn.Embedding(vocab, self.hidden)
+        self.layers = nn.ModuleList(_Layer(cfg) for _ in range(n_layers))
+        self.final_norm = RMSNorm(self.hidden, eps)
+        self.lm_head = nn.Linear(self.hidden, vocab, bias=False)
+
+        # RoPE (GPT-NeoX half-split, matches flash's rotary_interleaved=False).
+        inv_freq = 1.0 / (rope_theta ** (torch.arange(0, self.head_dim, 2).float() / self.head_dim))
+        t = torch.arange(max_len, dtype=torch.float32)
+        freqs = torch.outer(t, inv_freq)  # [max_len, head_dim/2]
+        self.register_buffer("cos", freqs.cos().to(dtype))
+        self.register_buffer("sin", freqs.sin().to(dtype))
+
+        # Static KV cache: [layer, batch=2, max_len, kv_heads, head_dim].
+        self.register_buffer("k_cache", torch.zeros(
+            n_layers, 2, max_len, self.n_kv, self.head_dim, dtype=dtype))
+        self.register_buffer("v_cache", torch.zeros_like(self.k_cache))
+        self.register_buffer("seqlens", torch.zeros(2, dtype=torch.int32))
+
+        self.graph: torch.cuda.CUDAGraph | None = None
+        self.token_buf = None
+        self.logits_buf = None
+
+    # ------------------------------------------------------------------ rope
+
+    def _rope(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        """x: [B, T, H, D], pos: [T] -> rotated x."""
+        cos = self.cos[pos].unsqueeze(0).unsqueeze(2)  # [1, T, 1, D/2]
+        sin = self.sin[pos].unsqueeze(0).unsqueeze(2)
+        x1, x2 = x[..., : self.head_dim // 2], x[..., self.head_dim // 2:]
+        return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+
+    def _rope_decode(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        """Per-batch-element rotation for decode: x [B, 1, H, D], pos [B]."""
+        cos = self.cos[pos].unsqueeze(1).unsqueeze(1)  # [B, 1, 1, D/2]
+        sin = self.sin[pos].unsqueeze(1).unsqueeze(1)
+        x1, x2 = x[..., : self.head_dim // 2], x[..., self.head_dim // 2:]
+        return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+
+    # --------------------------------------------------------------- prefill
+
+    @torch.inference_mode()
+    def _forward_cond(self, x: torch.Tensor, fill_cache: bool, cache_off: int):
+        """One forward over [1, T, hidden]. flash_attn_func (causal).
+        Returns logits at the last position."""
+        T = x.shape[1]
+        pos = torch.arange(T, device=x.device)
+        for li, layer in enumerate(self.layers):
+            h_in = layer.input_norm(x).reshape(-1, self.hidden)
+            qkv = layer.qkv(h_in)  # [1*T, h + 2kv]
+            q = qkv[:, : self.hidden].view(1, T, self.n_heads, self.head_dim)
+            k = qkv[:, self.hidden : self.hidden + self.kv_dim].view(1, T, self.n_kv, self.head_dim)
+            v = qkv[:, self.hidden + self.kv_dim :].view(1, T, self.n_kv, self.head_dim)
+            q = self._rope(q, pos)
+            k = self._rope(k, pos)
+            o = flash_attn_func(q, k, v, causal=True)  # [1, T, H, D] (b, s, h, d)
+            o = o.reshape(-1, self.hidden)
+            x = x + layer.o(o).reshape(1, T, self.hidden)
+            h2 = layer.post_norm(x)
+            gu = layer.gate_up(h2.reshape(-1, self.hidden)).reshape(1, T, layer.gate_up.out_features)
+            g, u = gu.chunk(2, dim=-1)
+            x = x + layer.down((F.silu(g) * u).reshape(-1, layer.down.in_features)).reshape(1, T, self.hidden)
+            if fill_cache:
+                self.k_cache[li, cache_off, :T].copy_(k.squeeze(0))
+                self.v_cache[li, cache_off, :T].copy_(v.squeeze(0))
+        h = self.final_norm(x)[:, -1:]
+        return self.lm_head(h)[0]  # [vocab]
+
+    def prefill(self, history: torch.Tensor) -> torch.Tensor:
+        """history: [1, L] -> logits [2, vocab] at the last position.
+
+        Branch 0 = full history (conditional); branch 1 = its last token
+        (unconditional, matches HF's guidance semantics). KV is written to
+        the static cache; seqlens = [L, 1].
+        """
+        L = history.shape[1]
+        x0 = self.embed(history)
+        cond_logits = self._forward_cond(x0, fill_cache=True, cache_off=0)
+        x1 = self.embed(history[:, -1:])
+        uncond_logits = self._forward_cond(x1, fill_cache=True, cache_off=1)
+        self.seqlens.copy_(torch.tensor([L, 1], dtype=torch.int32, device=x0.device))
+        return torch.stack([cond_logits, uncond_logits])  # [2, vocab]
+
+    # ------------------------------------------------------------ decode step
+
+    @torch.inference_mode()
+    def decode_step(self, token_ids: torch.Tensor) -> torch.Tensor:
+        """One batched decode step. token_ids: [2] (cond, uncond share the
+        same next token). Returns logits [2, vocab]. Writes KV at seqlens."""
+        x = self.embed(token_ids)  # [2, hidden]
+        if x.shape[0] < DECODE_PAD:
+            x = torch.cat([x, x.new_zeros(DECODE_PAD - x.shape[0], self.hidden)])
+        kv_s = self.seqlens
+        for li, layer in enumerate(self.layers):
+            h_in = layer.input_norm(x)
+            qkv = layer.qkv(h_in)[:2].contiguous()
+            q = qkv[:, : self.hidden].view(2, 1, self.n_heads, self.head_dim)
+            k = qkv[:, self.hidden : self.hidden + self.kv_dim].view(2, 1, self.n_kv, self.head_dim)
+            v = qkv[:, self.hidden + self.kv_dim :].view(2, 1, self.n_kv, self.head_dim)
+            # NOTE: rotary is applied here (verified vs HF) instead of inside
+            # flash_attn_with_kvcache, whose rotary path is broken in the
+            # sm_86 build (writes garbage keys; no-rotary path is exact).
+            q = self._rope_decode(q, kv_s)
+            k = self._rope_decode(k, kv_s)
+            o = flash_attn_with_kvcache(
+                q, self.k_cache[li], self.v_cache[li],
+                cache_seqlens=kv_s, k=k, v=v, causal=True)
+            o = o.view(2, self.hidden)
+            if o.shape[0] < DECODE_PAD:
+                o = torch.cat([o, o.new_zeros(DECODE_PAD - 2, self.hidden)])
+            x = x + layer.o(o)
+            h2 = layer.post_norm(x)
+            gu = layer.gate_up(h2)
+            g, u = gu.chunk(2, dim=-1)
+            x = x + layer.down(F.silu(g) * u)
+        self.seqlens.add_(1)
+        return self.lm_head(self.final_norm(x)[:2])  # [2, vocab]
+
+    # ------------------------------------------------------------ cuda graph
+
+    def warmup_decode(self, n: int = 3):
+        tok = torch.zeros(2, dtype=torch.int64, device=self.k_cache.device)
+        for _ in range(n):
+            self.decode_step(tok)
+
+    def capture_graph(self):
+        self.token_buf = torch.zeros(2, dtype=torch.int64, device=self.k_cache.device)
+        self.logits_buf = torch.empty(2, self.cfg.vocab_size, dtype=torch.float16,
+                                      device=self.k_cache.device)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph):
+            self.logits_buf.copy_(self.decode_step(self.token_buf))
+        return self.graph
+
+    def replay_step(self, token_ids: torch.Tensor) -> torch.Tensor:
+        self.token_buf.copy_(token_ids)
+        self.graph.replay()
+        return self.logits_buf
+
+    def reset(self):
+        self.seqlens.zero_()
+        self.k_cache.zero_()
+        self.v_cache.zero_()
+        self.graph = None
+
+    # ------------------------------------------------------------------- load
+
+    @classmethod
+    def from_ckpt(cls, ckpt_path: str, max_len: int = 16384, device: str = "cuda") -> "Int8LlamaDecoder":
+        """Load an INT8 checkpoint (convert.py output) plus the model config.
+
+        The config JSON must sit next to the checkpoint (config.json).
+        Weights land on CPU first, then the caller moves the decoder to
+        the GPU (avoids a 6GB VRAM peak during load).
+        """
+        from dataclasses import dataclass
+        import json
+        import os
+
+        from safetensors.torch import load_file
+
+        cfg_dir = os.path.dirname(os.path.abspath(ckpt_path))
+        with open(os.path.join(cfg_dir, "config.json")) as f:
+            raw = json.load(f)
+
+        @dataclass
+        class Cfg:
+            vocab_size: int = raw.get("vocab_size", 83968)
+            hidden_size: int = raw.get("hidden_size", 4096)
+            num_hidden_layers: int = raw.get("num_hidden_layers", 32)
+            num_attention_heads: int = raw.get("num_attention_heads", 32)
+            num_key_value_heads: int = raw.get("num_key_value_heads", 4)
+            head_dim: int = raw.get("head_dim", 128)
+            intermediate_size: int = raw.get("intermediate_size", 11008)
+            rms_norm_eps: float = raw.get("rms_norm_eps", 1e-5)
+            rope_theta: float = raw.get("rope_theta", 10000.0)
+            max_position_embeddings: int = raw.get("max_position_embeddings", 16384)
+
+        decoder = cls(Cfg(), max_len=max_len)
+        state = load_file(ckpt_path)
+        missing = decoder.load_state_dict(state, strict=False)
+        if missing.unexpected_keys:
+            raise ValueError(f"unexpected keys in checkpoint: {missing.unexpected_keys[:5]}")
+        return decoder

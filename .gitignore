@@ -1,0 +1,12 @@
+# generated artifacts (large)
+models/
+output/
+*.safetensors
+
+# python
+__pycache__/
+*.pyc
+.venv/
+
+# misc
+*.log
