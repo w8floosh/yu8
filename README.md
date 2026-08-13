@@ -3,18 +3,20 @@
 **INT8 TensorCore inference engine for YuE — lyrics to full songs with vocals.**
 
 `yu8` is a performance-oriented reimplementation of the YuE music generation
-pipeline, building on two existing YuE codebases and improving both:
+pipeline, building on two existing YuE implementations and improving both:
 
-- **[m-a-p/YuE](https://github.com/multimodal-art-projection/YuE)** — the
-  official reference implementation (the baseline we measured against), and
+- **[alisson-anjos/YuE-Interface](https://github.com/alisson-anjos/YuE-Interface)**
+  — the codebase we started from (itself a fork of the official
+  [m-a-p/YuE](https://github.com/multimodal-art-projection/YuE)); and
 - **[joeljuvel/YuE-UI](https://github.com/joeljuvel/YuE-UI)** — a Gradio UI
   with EXL2/ExLlamaV2 quantization and a smarter stage-2 loop (whose batching
   ideas we adopted).
 
-From the official implementation we kept the exact model semantics, token
-handling, and the full codec → mix → vocoder → post-processing chain; from
-YuE-UI we took stage-2 segment batching, silence padding, and window-sliced
-argmax. Everything in between — the actual inference hot paths — is new.
+From YuE-Interface (and, through it, the official implementation) we kept
+the exact model semantics, token handling, and the full codec → mix →
+vocoder → post-processing chain; from YuE-UI we took stage-2 segment
+batching, silence padding, and window-sliced argmax. Everything in between —
+the actual inference hot paths — is new.
 
 **Hardware scope.** This project was developed and optimized for a single
 GPU: **NVIDIA RTX 3080 Ti (Ampere, sm_86, 12 GB)**. It *runs* on any other
@@ -187,6 +189,7 @@ its own terms.
 
 ## Credits
 
+- [YuE-Interface](https://github.com/alisson-anjos/YuE-Interface) — the base this project started from (fork of the official YuE)
 - [YuE — Scaling Open Foundation Models for Long-Form Music Generation](https://github.com/multimodal-art-projection/YuE) (HKUST / M-A-P, Apache 2.0)
 - [YuE-UI](https://github.com/joeljuvel/YuE-UI) (stage-2 batching ideas)
 - [flash-attn](https://github.com/Dao-AILab/flash-attention) (BSD-3)
