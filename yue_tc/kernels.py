@@ -17,6 +17,8 @@ import torch.nn as nn
 import triton
 import triton.language as tl
 
+from yue_tc.backends import capabilities
+
 __all__ = ["Int8Linear", "quantize_weight"]
 
 
@@ -77,7 +79,13 @@ def _int8_linear_kernel(
 
 
 class Int8Linear(nn.Module):
-    """Fused TensorCore INT8 linear (weights [K, N] int8 + per-column scale)."""
+    """Fused TensorCore INT8 linear (weights [K, N] int8 + per-column scale).
+
+    Backend is chosen lazily at the first forward (device is known then):
+      - "triton": fused IMMA kernel (Ampere+);
+      - "int_mm": torch._int_mm fallback (Ampere+, no Triton);
+      - "fp16":   dequantized weights, plain matmul (any device).
+    """
 
     def __init__(self, in_features: int, out_features: int, bias: bool = False,
                  dtype: torch.dtype = torch.float16):
@@ -91,6 +99,15 @@ class Int8Linear(nn.Module):
             self.bias = nn.Parameter(torch.zeros(out_features, dtype=dtype))
         else:
             self.register_parameter("bias", None)
+        self.backend: str | None = None
+
+    @torch.no_grad()
+    def _make_fp16(self):
+        """Reconstruct fp16 weights from the INT8 form (lossy but portable)."""
+        self.register_buffer("w_fp16", (self.w_int8.float() * self.w_scale.unsqueeze(0)).half(),
+                             persistent=False)
+        del self._buffers["w_int8"]
+        del self._buffers["w_scale"]
 
     @torch.no_grad()
     def set_weight(self, w: torch.Tensor, bias: torch.Tensor | None = None):
@@ -101,9 +118,29 @@ class Int8Linear(nn.Module):
             self.bias.copy_(bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.backend is None:
+            self.backend = capabilities()["int8"] or "fp16"
+            if self.backend == "fp16":
+                self._make_fp16()
+        if self.backend == "fp16":
+            out = x.half() @ self.w_fp16
+            if self.bias is not None:
+                out = out + self.bias
+            return out
         x = x.contiguous()
         M, K = x.shape
         N = self.out_features
+        if self.backend == "int_mm":
+            a_scale = x.float().abs().amax(dim=1, keepdim=True).clamp(min=1e-12) / 127.0
+            a_int8 = torch.round(x.float() / a_scale).clamp(-127, 127).to(torch.int8)
+            if M <= 16:
+                pad = a_int8.new_zeros(32 - M, K)
+                a_int8 = torch.cat([a_int8, pad], dim=0)
+            acc = torch._int_mm(a_int8, self.w_int8)
+            out = (acc.float() * (a_scale * self.w_scale.unsqueeze(0))).half()[:M]
+            if self.bias is not None:
+                out = out + self.bias
+            return out
         out = torch.empty(M, N, dtype=torch.float16, device=x.device)
         BLOCK_M = 128 if M > 32 else 32
         grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, 128))

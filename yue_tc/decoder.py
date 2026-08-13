@@ -17,9 +17,8 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from flash_attn import flash_attn_func, flash_attn_with_kvcache
-
 from yue_tc.kernels import Int8Linear
+from yue_tc.backends import capabilities
 
 DECODE_PAD = 32  # decode GEMMs run at M=32 (torch cuBLAS IMMA needs M > 16)
 
@@ -93,8 +92,53 @@ class Int8LlamaDecoder(nn.Module):
         self.graph: torch.cuda.CUDAGraph | None = None
         self.token_buf = None
         self.logits_buf = None
+        self._attn: str | None = None
+        self._sdpa_gqa: bool = True
+        self._graphs_ok: bool = True
 
     # ------------------------------------------------------------------ rope
+
+    def _sdpa_full(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                   mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Portable full attention (torch SDPA); q/k/v [B, T, H/KV, D]."""
+        if self._sdpa_gqa:
+            ke, ve = k, v
+        else:
+            rep = self.n_heads // self.n_kv
+            ke = k.repeat_interleave(rep, dim=2)
+            ve = v.repeat_interleave(rep, dim=2)
+        return torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(1, 2), ke.transpose(1, 2), ve.transpose(1, 2),
+            is_causal=mask is None, attn_mask=mask).transpose(1, 2)
+
+    def _sdpa_kvcache(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                      li: int) -> torch.Tensor:
+        """Portable decode-step attention against the static KV cache."""
+        kv_s = self.seqlens
+        maxs = int(kv_s.max().item())
+        seq = maxs + 1
+        B = q.shape[0]
+        k_all = self.k_cache[li].new_zeros(B, seq, self.n_kv, self.head_dim)
+        v_all = self.v_cache[li].new_zeros(B, seq, self.n_kv, self.head_dim)
+        for b in range(B):
+            s = int(kv_s[b].item())
+            k_all[b, :s].copy_(self.k_cache[li, b, :s])
+            v_all[b, :s].copy_(self.v_cache[li, b, :s])
+            k_all[b, s] = k[b, 0]
+            v_all[b, s] = v[b, 0]
+            self.k_cache[li, b, s] = k[b, 0]
+            self.v_cache[li, b, s] = v[b, 0]
+        ar = torch.arange(seq, device=q.device)
+        mask = torch.where(ar[None, :] > kv_s[:, None],
+                           torch.full((1, 1), float("-inf"), device=q.device, dtype=torch.float16),
+                           torch.zeros(1, 1, device=q.device, dtype=torch.float16))
+        return self._sdpa_full(q, k_all, v_all, mask.unsqueeze(1).unsqueeze(1))  # [B,1,1,seq]
+
+    def _attn_init(self, dev):
+        caps = capabilities()
+        self._attn = caps["attn"]
+        self._sdpa_gqa = caps["sdpa_gqa"]
+        self._graphs_ok = caps["graphs"]
 
     def _rope(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         """x: [B, T, H, D], pos: [T] -> rotated x."""
@@ -117,6 +161,8 @@ class Int8LlamaDecoder(nn.Module):
         """One forward over [1, T, hidden]. flash_attn_func (causal).
         Returns logits at the last position."""
         T = x.shape[1]
+        if self._attn is None:
+            self._attn_init(x.device)
         pos = torch.arange(T, device=x.device)
         for li, layer in enumerate(self.layers):
             h_in = layer.input_norm(x).reshape(-1, self.hidden)
@@ -126,7 +172,11 @@ class Int8LlamaDecoder(nn.Module):
             v = qkv[:, self.hidden + self.kv_dim :].view(1, T, self.n_kv, self.head_dim)
             q = self._rope(q, pos)
             k = self._rope(k, pos)
-            o = flash_attn_func(q, k, v, causal=True)  # [1, T, H, D] (b, s, h, d)
+            if self._attn == "flash":
+                from flash_attn import flash_attn_func
+                o = flash_attn_func(q, k, v, causal=True)  # [1, T, H, D]
+            else:
+                o = self._sdpa_full(q, k, v)  # causal (same q/k length)
             o = o.reshape(-1, self.hidden)
             x = x + layer.o(o).reshape(1, T, self.hidden)
             h2 = layer.post_norm(x)
@@ -159,6 +209,8 @@ class Int8LlamaDecoder(nn.Module):
         """Plain prefill (no CFG branch): input_ids [B, L] -> cache filled,
         seqlens = [L] * B. Used by stage 2 (batch refinement)."""
         B, L = input_ids.shape
+        if self._attn is None:
+            self._attn_init(input_ids.device)
         pos = torch.arange(L, device=input_ids.device)
         x = self.embed(input_ids)
         for li, layer in enumerate(self.layers):
@@ -169,7 +221,11 @@ class Int8LlamaDecoder(nn.Module):
             v = qkv[:, self.hidden + self.kv_dim :].view(B, L, self.n_kv, self.head_dim)
             q = self._rope(q, pos)
             k = self._rope(k, pos)
-            o = flash_attn_func(q, k, v, causal=True)  # [B, L, H, D]
+            if self._attn == "flash":
+                from flash_attn import flash_attn_func
+                o = flash_attn_func(q, k, v, causal=True)  # [B, L, H, D]
+            else:
+                o = self._sdpa_full(q, k, v)
             o = o.reshape(-1, self.hidden)
             x = x + layer.o(o).reshape(B, L, self.hidden)
             h2 = layer.post_norm(x)
@@ -187,6 +243,8 @@ class Int8LlamaDecoder(nn.Module):
         """One batched decode step. token_ids: [B] (all rows share the same
         next token). Returns logits [B, vocab]. Writes KV at seqlens."""
         B = self.batch_size
+        if self._attn is None:
+            self._attn_init(token_ids.device)
         x = self.embed(token_ids)  # [B, hidden]
         if x.shape[0] < DECODE_PAD:
             x = torch.cat([x, x.new_zeros(DECODE_PAD - x.shape[0], self.hidden)])
@@ -202,9 +260,13 @@ class Int8LlamaDecoder(nn.Module):
             # sm_86 build (writes garbage keys; no-rotary path is exact).
             q = self._rope_decode(q, kv_s)
             k = self._rope_decode(k, kv_s)
-            o = flash_attn_with_kvcache(
-                q, self.k_cache[li], self.v_cache[li],
-                cache_seqlens=kv_s, k=k, v=v, causal=True)
+            if self._attn == "flash":
+                from flash_attn import flash_attn_with_kvcache
+                o = flash_attn_with_kvcache(
+                    q, self.k_cache[li], self.v_cache[li],
+                    cache_seqlens=kv_s, k=k, v=v, causal=True)
+            else:
+                o = self._sdpa_kvcache(q, k, v, li)
             o = o.view(B, self.hidden)
             if o.shape[0] < DECODE_PAD:
                 o = torch.cat([o, o.new_zeros(DECODE_PAD - B, self.hidden)])
@@ -224,12 +286,18 @@ class Int8LlamaDecoder(nn.Module):
             self.decode_step(tok)
 
     def capture_graph(self):
+        if not getattr(self, "_graphs_ok", True):
+            return None
         self.token_buf = torch.zeros(self.batch_size, dtype=torch.int64, device=self.k_cache.device)
         self.logits_buf = torch.empty(self.batch_size, self.cfg.vocab_size, dtype=torch.float16,
                                       device=self.k_cache.device)
-        self.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph):
-            self.logits_buf.copy_(self.decode_step(self.token_buf))
+        try:
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph):
+                self.logits_buf.copy_(self.decode_step(self.token_buf))
+        except Exception:
+            self.graph = None
+            self._graphs_ok = False
         return self.graph
 
     def replay_step(self, token_ids: torch.Tensor) -> torch.Tensor:
