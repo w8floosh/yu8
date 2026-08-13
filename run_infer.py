@@ -297,8 +297,18 @@ def main():
     SILENCE = 45798  # xcodec code 464 in token space (YuE-UI's silence padding)
 
     def stage2_generate_batch_int8(decoder, prompt_ids, codec_ids, trim_frames):
-        """Teacher-forced refinement via the INT8 decoder engine (CUDA graph)."""
+        """Teacher-forced refinement via the INT8 decoder engine (CUDA graph).
+
+        The decoder's KV cache is sized for its max batch; the final segment
+        batch may be smaller, so pad up to that size (duplicated rows) and
+        return only the real rows.
+        """
         B = prompt_ids.shape[0]
+        if B < decoder.batch_size:
+            pad = decoder.batch_size - B
+            prompt_ids = np.concatenate([prompt_ids, np.repeat(prompt_ids[:1], pad, axis=0)], axis=0)
+            codec_ids = np.concatenate([codec_ids, np.repeat(codec_ids[:1], pad, axis=0)], axis=0)
+            trim_frames = trim_frames + [0] * pad
         prompt_t = torch.as_tensor(prompt_ids).to(device)
         codec_t = torch.as_tensor(codec_ids).to(device)
         decoder.prefill_batch(prompt_t)
@@ -306,7 +316,7 @@ def main():
             decoder.warmup_decode(3)
             decoder.seqlens.fill_(prompt_t.shape[1])
             decoder.capture_graph()
-        per_row = [[] for _ in range(B)]
+        per_row = [[] for _ in range(decoder.batch_size)]
         for f in range(codec_t.shape[1]):
             logits = decoder.replay_step(codec_t[:, f])
             toks = [codec_t[:, f]]
@@ -314,13 +324,13 @@ def main():
                 t = logits[:, 46358:53526].argmax(dim=-1) + 46358
                 toks.append(t)
                 logits = decoder.replay_step(t)
-            frame = torch.stack(toks)  # [8, B]
-            for b in range(B):
+            frame = torch.stack(toks)  # [8, batch_size]
+            for b in range(decoder.batch_size):
                 per_row[b].append(frame[:, b])
-        streams = [torch.stack(per_row[b]).reshape(-1).cpu().numpy() for b in range(B)]
-        for b in range(B):
+        streams = [torch.stack(per_row[b]).reshape(-1).cpu().numpy() for b in range(decoder.batch_size)]
+        for b in range(decoder.batch_size):
             streams[b] = streams[b][:8 * trim_frames[b]]
-        return streams
+        return streams[:B]
 
     def stage2_generate_batch(model, prompt_ids, codec_ids, trim_frames):
         """Continuous teacher-forced decode for a batch of equal-length segments.
