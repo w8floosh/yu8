@@ -437,6 +437,14 @@ def main():
         stage1_output_set, batch_size=args.stage2_batch_size, int8_decoder=int8_decoder)
     print("Stage 2 DONE.\n")
 
+    # Free the stage-2 model before the codec decode/mix (the long-track
+    # conv1d needs the VRAM; official YuE offloads stage-1 but not stage-2).
+    if int8_decoder is not None:
+        int8_decoder.cpu()
+    else:
+        model_stage2.cpu()
+    torch.cuda.empty_cache()
+
     # ---- mix tracks at 16 kHz, then vocoder-upsample to 48 kHz
     import soundfile as sf
 

@@ -20,27 +20,27 @@ import functools
 import os
 
 import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _probe_int8_kernel(a_ptr, b_ptr, c_ptr, M: tl.constexpr, K: tl.constexpr, N: tl.constexpr):
+    offs_m = tl.arange(0, M)
+    offs_n = tl.arange(0, N)
+    offs_k = tl.arange(0, K)
+    a = tl.load(a_ptr + offs_m[:, None] * K + offs_k[None, :])
+    b = tl.load(b_ptr + offs_k[:, None] * N + offs_n[None, :])
+    acc = tl.dot(a, b)  # int8 x int8 -> int32
+    tl.store(c_ptr + offs_m[:, None] * N + offs_n[None, :], acc)
 
 
 def _probe_triton_int8(dev: torch.device) -> bool:
-    import triton
-    import triton.language as tl
-
-    @triton.jit
-    def _probe_kernel(a_ptr, b_ptr, c_ptr, M: tl.constexpr, K: tl.constexpr, N: tl.constexpr):
-        offs_m = tl.arange(0, M)
-        offs_n = tl.arange(0, N)
-        offs_k = tl.arange(0, K)
-        a = tl.load(a_ptr + offs_m[:, None] * K + offs_k[None, :])
-        b = tl.load(b_ptr + offs_k[:, None] * N + offs_n[None, :])
-        acc = tl.dot(a, b)  # int8 x int8 -> int32
-        tl.store(c_ptr + offs_m[:, None] * N + offs_n[None, :], acc)
-
-    M = K = N = 16
+    M, K, N = 16, 32, 16  # int8 mma needs K >= 32
     a = torch.zeros(M, K, dtype=torch.int8, device=dev)
     b = torch.zeros(K, N, dtype=torch.int8, device=dev)
     c = torch.zeros(M, N, dtype=torch.int32, device=dev)
-    _probe_kernel[(1,)](a, b, c, M=M, K=K, N=N)
+    _probe_int8_kernel[(1,)](a, b, c, M=M, K=K, N=N)
     torch.cuda.synchronize()
     return True
 
